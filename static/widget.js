@@ -163,8 +163,9 @@
     .ai-pcard__name:hover { color: #EC008C !important; }
     .ai-pcard__meta { font-size: 12px; color: #6b6b70; margin-top: 2px; line-height: 1.35; }
     .ai-pcard__dot { margin: 0 5px; opacity: .7; }
-    .ai-pcard__row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
-    .ai-pcard__price { font-weight: 700; font-size: 15px; color: #1d1d1f; }
+    .ai-pcard__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; margin-top: 8px; }
+    .ai-pcard__row > div { white-space: nowrap; }
+    .ai-pcard__price { font-weight: 700; font-size: 15px; color: #1d1d1f; white-space: nowrap; }
     .ai-pcard__stock { display: block; font-size: 11px; color: #2f7a46; margin-top: 1px; }
     .ai-pcard__stock::before {
       content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
@@ -173,7 +174,7 @@
     .ai-pcard__stock.out { color: #9a9a9f; }
     .ai-pcard__add {
       font: 700 12px/1 inherit; font-family: inherit; letter-spacing: .02em; color: #fff; background: #EC008C;
-      border: 0; border-radius: 8px; padding: 9px 14px; cursor: pointer; white-space: nowrap; transition: background .15s;
+      border: 0; border-radius: 8px; padding: 9px 12px; cursor: pointer; white-space: nowrap; transition: background .15s;
     }
     .ai-pcard__add:hover:not(:disabled) { background: #C70074; }
     .ai-pcard__add:disabled { background: #e6e6e8; color: #8a8a8f; cursor: default; }
