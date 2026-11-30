@@ -162,7 +162,7 @@ def _wc_search(query: str = "", category_id: int = 0, per_page: int = 10,
         # Only the fields read below: a 50-product search drops from ~1 MB to
         # ~180 KB, ~1.2s faster (measured 2026-10-26). Same products, same order.
         # attributes: only for the card detail line (flavour count), +~10% payload.
-        "_fields": "id,name,price,permalink,images,categories,stock_status,attributes",
+        "_fields": "id,name,price,permalink,images,categories,stock_status,attributes,type",
         "consumer_key": WC_CONSUMER_KEY,
         "consumer_secret": WC_CONSUMER_SECRET,
     }
@@ -221,7 +221,7 @@ def _wc_search(query: str = "", category_id: int = 0, per_page: int = 10,
 
 _CARD_TTL = 600  # seconds
 _CARD_MAX = 10
-_CARD_FIELDS = "id,name,price,permalink,images,categories,stock_status,attributes"
+_CARD_FIELDS = "id,name,price,permalink,images,categories,stock_status,attributes,type"
 _card_cache: dict[int, tuple[float, dict]] = {}
 _card_cache_lock = threading.Lock()
 
@@ -294,6 +294,10 @@ def _build_card(p: dict) -> dict:
         "price": _format_price(p.get("price")),
         "url": p.get("permalink", ""),
         "stock_status": p.get("stock_status", "instock"),
+        # Variable products (flavour / colour choices) can't be added with a bare
+        # product_id: wc-ajax add_to_cart errors. The widget links these to the
+        # product page instead ("Choose options"), as iBeef does.
+        "has_options": p.get("type") == "variable",
     }
     if p.get("images"):
         card["image_url"] = p["images"][0]["src"]

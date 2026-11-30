@@ -422,7 +422,12 @@ Craving something sweet? 😋 Ask me anything — I can help you find the perfec
 
       const btn = document.createElement('button');
       btn.className = 'ai-pcard__add';
-      if (inStock && p.id) {
+      if (inStock && p.has_options) {
+        // Variable product (flavour / colour to pick): a bare product_id add fails,
+        // so open the product page to choose there.
+        btn.textContent = 'Choose options';
+        btn.addEventListener('click', () => window.open(url, '_blank', 'noopener,noreferrer'));
+      } else if (inStock && p.id) {
         btn.textContent = 'Add to cart';
         btn.addEventListener('click', () => addToCartAjax(p.id, btn));
       } else {
