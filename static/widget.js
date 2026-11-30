@@ -47,7 +47,7 @@
       background: #fff; border-radius: 16px;
       box-shadow: 0 8px 40px rgba(0,0,0,0.18);
       display: none; flex-direction: column; overflow: hidden;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-family: 'Chivo', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       animation: ai-slide-up 0.2s ease;
     }
     #ai-chat-window.open { display: flex; }
@@ -147,41 +147,38 @@
       cursor: pointer; transition: background 0.15s, color 0.15s; white-space: nowrap;
     }
     .ai-chip:hover { background: #EC008C; color: #fff; }
-    .ai-product-grid {
-      display: grid; grid-template-columns: repeat(2, 1fr);
-      gap: 8px; width: 100%; margin-top: 4px;
+    /* Product cards: rows inside the reply bubble (Planned-Updates/30.11.2026.md) */
+    .ai-msg--rich { max-width: 96%; background: #FBF1F6; padding: 12px 12px 4px; }
+    .ai-msg--rich .ai-seg { margin: 0 2px 10px; }
+    .ai-cards { white-space: normal; }
+    .ai-pcard {
+      display: grid; grid-template-columns: 76px 1fr; gap: 12px; background: #fff;
+      border: 1px solid #F0DCE7; border-radius: 12px; padding: 10px; margin: 0 0 8px;
     }
-    .ai-product-card {
-      background: #fff; border: 1.5px solid #e8e8e8; border-radius: 12px;
-      overflow: hidden; color: #111;
-      transition: box-shadow 0.15s, transform 0.15s;
-      display: flex; flex-direction: column;
+    .ai-pcard__ph { width: 76px; height: 76px; border-radius: 8px; overflow: hidden; background: #FBF1F6; display: block; }
+    .ai-pcard__ph img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .ai-pcard__body { min-width: 0; display: flex; flex-direction: column; }
+    .ai-pcard__name { font-weight: 700; font-size: 14px; line-height: 1.3; color: #1d1d1f; text-decoration: none; }
+    .ai-msg .ai-pcard__name { text-decoration: none; color: #1d1d1f; }
+    .ai-pcard__name:hover { color: #EC008C !important; }
+    .ai-pcard__meta { font-size: 12px; color: #6b6b70; margin-top: 2px; line-height: 1.35; }
+    .ai-pcard__dot { margin: 0 5px; opacity: .7; }
+    .ai-pcard__row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+    .ai-pcard__price { font-weight: 700; font-size: 15px; color: #1d1d1f; }
+    .ai-pcard__stock { display: block; font-size: 11px; color: #2f7a46; margin-top: 1px; }
+    .ai-pcard__stock::before {
+      content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+      background: currentColor; margin-right: 5px; vertical-align: 1px;
     }
-    .ai-product-card:hover { box-shadow: 0 4px 16px rgba(0,0,0,0.12); transform: translateY(-2px); }
-    .ai-product-card__img  { width: 100%; aspect-ratio: 1; object-fit: cover; background: #f4f4f4; display: block; }
-    .ai-product-card__img.loading { min-height: 120px; }
-    .ai-product-card__info { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 2px; flex: 1; }
-    .ai-product-card__title {
-      font-size: 12px; font-weight: 600; line-height: 1.3;
-      overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    .ai-pcard__stock.out { color: #9a9a9f; }
+    .ai-pcard__add {
+      font: 700 12px/1 inherit; font-family: inherit; letter-spacing: .02em; color: #fff; background: #EC008C;
+      border: 0; border-radius: 8px; padding: 9px 14px; cursor: pointer; white-space: nowrap; transition: background .15s;
     }
-    .ai-product-card__price { font-size: 12px; color: #555; margin-top: 2px; }
-    .ai-product-card__actions { margin-top: 6px; display: flex; gap: 4px; }
-    .ai-product-card__cta {
-      flex: 1; font-size: 11px; font-weight: 600; text-align: center;
-      color: #EC008C; border: 1.5px solid #EC008C; background: #fff;
-      border-radius: 6px; padding: 4px 6px; text-decoration: none;
-      transition: background 0.15s, color 0.15s;
-    }
-    .ai-product-card__cta:hover { background: #EC008C; color: #fff; }
-    .ai-product-card__atc {
-      flex: 1; font-size: 11px; font-weight: 600; text-align: center; cursor: pointer;
-      color: #fff; background: #EC008C; border: none; border-radius: 6px; padding: 4px 6px;
-      transition: background 0.15s; line-height: 1.4;
-    }
-    .ai-product-card__atc:hover:not(:disabled) { background: #C70074; }
-    .ai-product-card__atc:disabled { background: #bbb; cursor: default; }
-    .ai-product-card__atc.added { background: #16a34a; }
+    .ai-pcard__add:hover:not(:disabled) { background: #C70074; }
+    .ai-pcard__add:disabled { background: #e6e6e8; color: #8a8a8f; cursor: default; }
+    .ai-pcard__add.added { background: #2f7a46; color: #fff; }
+    .ai-pcard--sold .ai-pcard__ph img { opacity: .55; }
   `;
   document.head.appendChild(style);
 
@@ -359,61 +356,86 @@ Craving something sweet? 😋 Ask me anything — I can help you find the perfec
     }
   }
 
-  function appendProductCards(products) {
-    if (!products || !products.length) return;
-    const grid = document.createElement('div');
-    grid.className = 'ai-product-grid';
+  function safeUrl(raw) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+    } catch {}
+    return '#';
+  }
+
+  // Product cards as rows, built from server-resolved store data. Returns the list
+  // element; the caller puts it inside the reply bubble.
+  function buildProductCards(products) {
+    const list = document.createElement('div');
+    list.className = 'ai-cards';
     products.forEach(p => {
-      const card = document.createElement('div');
-      card.className = 'ai-product-card';
-
-      let productUrl = '#';
-      try {
-        const u = new URL(p.url);
-        if (u.protocol === 'https:' || u.protocol === 'http:') productUrl = u.href;
-      } catch {}
-
-      const imgLink = document.createElement('a');
-      imgLink.href = productUrl; imgLink.target = '_blank'; imgLink.rel = 'noopener noreferrer';
-      const img = document.createElement('img');
-      img.className = 'ai-product-card__img loading';
-      img.alt = p.title || '';
-      img.onload  = () => img.classList.remove('loading');
-      img.onerror = () => { img.style.display = 'none'; };
-      if (p.image_url) img.src = p.image_url;
-      imgLink.appendChild(img);
-
-      const info = document.createElement('div');
-      info.className = 'ai-product-card__info';
-      const titleEl = document.createElement('div'); titleEl.className = 'ai-product-card__title'; titleEl.textContent = p.title || '';
-      const priceEl = document.createElement('div'); priceEl.className = 'ai-product-card__price'; priceEl.textContent = p.price || '';
-
-      const actions = document.createElement('div');
-      actions.className = 'ai-product-card__actions';
-
-      const viewLink = document.createElement('a');
-      viewLink.className = 'ai-product-card__cta';
-      viewLink.href = productUrl; viewLink.target = '_blank'; viewLink.rel = 'noopener noreferrer';
-      viewLink.textContent = 'View →';
-
-      const atcBtn = document.createElement('button');
-      atcBtn.className = 'ai-product-card__atc';
+      const url = safeUrl(p.url);
       const inStock = !p.stock_status || p.stock_status === 'instock';
-      if (inStock && p.id) {
-        atcBtn.textContent = 'Add to cart';
-        atcBtn.addEventListener('click', () => addToCartAjax(p.id, atcBtn));
-      } else {
-        atcBtn.textContent = 'Out of stock';
-        atcBtn.disabled = true;
+      const card = document.createElement('div');
+      card.className = 'ai-pcard' + (inStock ? '' : ' ai-pcard--sold');
+
+      const ph = document.createElement('a');
+      ph.className = 'ai-pcard__ph';
+      ph.href = url; ph.target = '_blank'; ph.rel = 'noopener noreferrer';
+      if (p.image_url) {
+        // Only build the <img> when there is a URL: one with no src never fires
+        // onerror and shows the browser's broken-image icon instead.
+        const img = document.createElement('img');
+        img.alt = p.title || ''; img.loading = 'lazy';
+        img.onerror = () => { img.style.visibility = 'hidden'; };
+        img.src = p.image_url;
+        ph.appendChild(img);
       }
 
-      actions.append(viewLink, atcBtn);
-      info.append(titleEl, priceEl, actions);
-      card.append(imgLink, info);
-      grid.appendChild(card);
+      const body = document.createElement('div');
+      body.className = 'ai-pcard__body';
+      const name = document.createElement('a');
+      name.className = 'ai-pcard__name';
+      name.href = url; name.target = '_blank'; name.rel = 'noopener noreferrer';
+      name.textContent = p.title || '';
+      body.appendChild(name);
+
+      if (p.meta) {
+        const meta = document.createElement('div');
+        meta.className = 'ai-pcard__meta';
+        p.meta.split(' · ').forEach((part, idx) => {
+          if (idx) {
+            const dot = document.createElement('span');
+            dot.className = 'ai-pcard__dot'; dot.textContent = '·';
+            meta.appendChild(dot);
+          }
+          meta.appendChild(document.createTextNode(part));
+        });
+        body.appendChild(meta);
+      }
+
+      const row = document.createElement('div');
+      row.className = 'ai-pcard__row';
+      const left = document.createElement('div');
+      const price = document.createElement('span');
+      price.className = 'ai-pcard__price'; price.textContent = p.price || '';
+      const stock = document.createElement('span');
+      stock.className = 'ai-pcard__stock' + (inStock ? '' : ' out');
+      stock.textContent = inStock ? 'In stock' : 'Sold out';
+      left.append(price, stock);
+
+      const btn = document.createElement('button');
+      btn.className = 'ai-pcard__add';
+      if (inStock && p.id) {
+        btn.textContent = 'Add to cart';
+        btn.addEventListener('click', () => addToCartAjax(p.id, btn));
+      } else {
+        btn.textContent = 'Sold out';
+        btn.disabled = true;
+      }
+      row.append(left, btn);
+      body.appendChild(row);
+
+      card.append(ph, body);
+      list.appendChild(card);
     });
-    messages.appendChild(grid);
-    messages.scrollTop = messages.scrollHeight;
+    return list;
   }
 
   async function sendMessage() {
@@ -430,7 +452,20 @@ Craving something sweet? 😋 Ask me anything — I can help you find the perfec
     messages.scrollTop   = messages.scrollHeight;
 
     const bubble = appendMessage('assistant', '');
-    let   buffer = '';
+    // The reply is built from segments: text, product cards, more text, in the
+    // order the server sends them (Planned-Updates/30.11.2026.md).
+    let   seg = null;
+    let   segBuf = '';
+    const addText = (t) => {
+      if (!seg) {
+        seg = document.createElement('div');
+        seg.className = 'ai-seg';
+        bubble.appendChild(seg);
+        segBuf = '';
+      }
+      segBuf += t;
+      renderText(seg, segBuf);
+    };
 
     try {
       const res = await fetch(`${BACKEND}/api/sessions/${sessionId}/chat`, {
@@ -458,12 +493,16 @@ Craving something sweet? 😋 Ask me anything — I can help you find the perfec
 
           if (event.type === 'text') {
             typing.style.display = 'none';
-            buffer += event.content;
-            renderText(bubble, buffer);
+            addText(event.content);
             messages.scrollTop = messages.scrollHeight;
           } else if (event.type === 'products') {
             typing.style.display = 'none';
-            appendProductCards(event.products);
+            if (event.products && event.products.length) {
+              bubble.classList.add('ai-msg--rich');
+              bubble.appendChild(buildProductCards(event.products));
+              seg = null;
+              messages.scrollTop = messages.scrollHeight;
+            }
           } else if (event.type === 'order_confirmed') {
             typing.style.display = 'none';
             appendOrderConfirmed(event.order_number);

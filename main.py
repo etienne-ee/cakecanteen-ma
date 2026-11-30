@@ -161,7 +161,8 @@ def _wc_search(query: str = "", category_id: int = 0, per_page: int = 10,
         "status": "publish",
         # Only the fields read below: a 50-product search drops from ~1 MB to
         # ~180 KB, ~1.2s faster (measured 2026-10-26). Same products, same order.
-        "_fields": "id,name,price,permalink,images,categories,stock_status",
+        # attributes: only for the card detail line (flavour count), +~10% payload.
+        "_fields": "id,name,price,permalink,images,categories,stock_status,attributes",
         "consumer_key": WC_CONSUMER_KEY,
         "consumer_secret": WC_CONSUMER_SECRET,
     }
@@ -182,6 +183,7 @@ def _wc_search(query: str = "", category_id: int = 0, per_page: int = 10,
         )
         resp.raise_for_status()
         products = resp.json()
+    _remember_products(products)
 
     # When doing a keyword search without a category, prefer title matches
     if query and not category_id:
@@ -209,6 +211,181 @@ def _wc_search(query: str = "", category_id: int = 0, per_page: int = 10,
         for p in products[:per_page]
     ]
 
+
+
+# ── Product cards (Planned-Updates/30.11.2026.md) ─────────────────────────────
+# The agent's products block carries ids only; every card field is rebuilt here from
+# live store data, so a name, price or link can't drift from the store. Searches
+# drop their raw products into a short-lived cache, so a card shown straight after a
+# search costs no extra API call; misses are fetched in one include= call.
+
+_CARD_TTL = 600  # seconds
+_CARD_MAX = 10
+_CARD_FIELDS = "id,name,price,permalink,images,categories,stock_status,attributes"
+_card_cache: dict[int, tuple[float, dict]] = {}
+_card_cache_lock = threading.Lock()
+
+# First matching category wins, checked in this order.
+_CARD_TYPES = [
+    ("Cheesecakes", "Cheesecake"),
+    ("Lunchbox Cakes", "Bento"),
+    ("Cupcakes", "Cupcakes"),
+    ("Cake Loaves", "Cake loaf"),
+    ("Classic Cakes", "Classic cake"),
+    ("deli cakes", "Deli cake"),
+    ("Maximalist Cakes", "Maximalist cake"),
+    ("Savoury", "Savoury"),
+    ("Sweet Treats", "Sweet treat"),
+]
+_SIZE_SUFFIX_RE = re.compile(r"\s*\((\d+(?:\.\d+)?\s?(?:cm|mm|g|kg|pc|pcs|ml))\)\s*$", re.IGNORECASE)
+
+
+def _safe_err(exc: Exception) -> str:
+    """Loggable error detail. Never str(exc) for Woo calls: httpx errors carry the
+    request URL, which holds the consumer key/secret as query params."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+def _remember_products(raw_products: list[dict]) -> None:
+    now = time.monotonic()
+    with _card_cache_lock:
+        for p in raw_products:
+            if isinstance(p, dict) and isinstance(p.get("id"), int):
+                _card_cache[p["id"]] = (now, p)
+        if len(_card_cache) > 2000:  # bound a long-lived container
+            for pid, (ts, _) in list(_card_cache.items()):
+                if now - ts > _CARD_TTL:
+                    del _card_cache[pid]
+
+
+def _format_price(raw) -> str:
+    try:
+        value = float(raw or 0)
+    except (TypeError, ValueError):
+        return ""
+    return f"R{value:.0f}" if value == int(value) else f"R{value:.2f}"
+
+
+def _build_card(p: dict) -> dict:
+    name = _html.unescape(p.get("name") or "").strip()
+    size = ""
+    m = _SIZE_SUFFIX_RE.search(name)
+    if m:
+        size = m.group(1).replace(" ", "")
+        name = name[:m.start()].strip()
+
+    cat_names = [_html.unescape(c.get("name", "")) for c in p.get("categories", [])]
+    kind = next((label for cat, label in _CARD_TYPES if cat in cat_names), "")
+    detail = size
+    if not detail:
+        flavours = next((a for a in p.get("attributes", [])
+                         if (a.get("name") or "").strip().lower() == "flavour"), None)
+        if flavours and len(flavours.get("options", [])) >= 2:
+            detail = f"{len(flavours['options'])} flavours"
+    if any(c in ("Cape Town Only", "CPT Only") for c in cat_names):
+        detail = "Cape Town only"
+
+    card = {
+        "id": p["id"],
+        "title": name,
+        "meta": " · ".join(x for x in (kind, detail) if x),
+        "price": _format_price(p.get("price")),
+        "url": p.get("permalink", ""),
+        "stock_status": p.get("stock_status", "instock"),
+    }
+    if p.get("images"):
+        card["image_url"] = p["images"][0]["src"]
+    return card
+
+
+def _resolve_products(raw) -> list[dict]:
+    """Trust only the ids in the agent's block. Unknown ids and duplicates are
+    dropped; at most _CARD_MAX cards, in the agent's order. Never raises."""
+    if not isinstance(raw, list):
+        return []
+    ids: list[int] = []
+    for item in raw:
+        pid = item.get("id") if isinstance(item, dict) else item
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            continue
+        if pid not in ids:
+            ids.append(pid)
+    ids = ids[:_CARD_MAX]
+    if not ids:
+        return []
+
+    now = time.monotonic()
+    found: dict[int, dict] = {}
+    with _card_cache_lock:
+        for pid in ids:
+            hit = _card_cache.get(pid)
+            if hit and now - hit[0] <= _CARD_TTL:
+                found[pid] = hit[1]
+    missing = [pid for pid in ids if pid not in found]
+    if missing:
+        try:
+            with httpx.Client(timeout=5) as http:
+                resp = http.get(
+                    f"{WC_STORE_URL.rstrip('/')}/wp-json/wc/v3/products",
+                    params={
+                        "include": ",".join(str(i) for i in missing),
+                        "per_page": len(missing),
+                        "status": "publish",
+                        "_fields": _CARD_FIELDS,
+                        "consumer_key": WC_CONSUMER_KEY,
+                        "consumer_secret": WC_CONSUMER_SECRET,
+                    },
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; CakeCartBot/1.0)"},
+                )
+                resp.raise_for_status()
+                fetched = resp.json()
+            _remember_products(fetched)
+            for p in fetched:
+                found[p["id"]] = p
+        except Exception as exc:
+            print(f"⚠️  product cards: include fetch for {missing} failed ({_safe_err(exc)}); showing cached cards only")
+        still = [pid for pid in missing if pid not in found]
+        if still:
+            print(f"⚠️  product cards: dropped unknown ids {still}")
+
+    cards = []
+    for pid in ids:
+        if pid in found:
+            try:
+                cards.append(_build_card(found[pid]))
+            except Exception as exc:
+                print(f"⚠️  product cards: could not build card {pid} ({exc})")
+    return cards
+
+
+_PRODUCTS_FENCE_RE = re.compile(r"```products\s*(\[.*?\])\s*```", re.DOTALL)
+
+
+def _split_reply(text: str) -> list[tuple[str, object]]:
+    """[('text', ...), ('products', [cards]), ('text', ...)] in document order.
+    Empty text parts are skipped; a block that won't parse or resolves to no cards
+    is dropped, its surrounding text still goes out."""
+    parts: list[tuple[str, object]] = []
+    last = 0
+    for m in _PRODUCTS_FENCE_RE.finditer(text):
+        before = text[last:m.start()].strip()
+        if before:
+            parts.append(("text", before))
+        try:
+            cards = _resolve_products(json.loads(m.group(1)))
+        except json.JSONDecodeError:
+            cards = []
+        if cards:
+            parts.append(("products", cards))
+        last = m.end()
+    tail = text[last:].strip()
+    if tail:
+        parts.append(("text", tail))
+    return parts
 
 @wc_mcp.tool()
 def search_products(query: str, category_id: int = 0, per_page: int = 10,
@@ -408,7 +585,7 @@ def _fetch_wc_categories() -> list[dict]:
                 if c["count"] > 0 and c["name"] != "Uncategorized"
             ]
     except Exception as exc:
-        print(f"⚠️  Could not fetch categories: {exc}")
+        print(f"⚠️  Could not fetch categories: {_safe_err(exc)}")
         return []
 
 
@@ -462,7 +639,7 @@ def _fetch_shipping_methods() -> list[tuple[str, list[str]]]:
             raise ValueError("no zones with enabled courier methods")
         return out
     except Exception as exc:
-        print(f"⚠️  Could not fetch shipping zones, using fallback snapshot: {exc}")
+        print(f"⚠️  Could not fetch shipping zones, using fallback snapshot: {_safe_err(exc)}")
         return SHIPPING_METHODS_FALLBACK
 
 
@@ -766,26 +943,41 @@ offer to look further.
 
 ## Product cards
 
-Whenever you list one or more products, append a JSON block at the very end of your message in exactly this format (nothing after the closing fence):
+Whenever you show the customer one or more products, put a products block in your message where the cards should appear. List only the product ids, in the order you want them shown:
 
 ```products
-[
-  {{
-    "id": 123,
-    "title": "Product Name",
-    "price": "R 0.00",
-    "image_url": "https://...",
-    "url": "https://...",
-    "stock_status": "instock"
-  }}
-]
+[{{"id": 52116}}, {{"id": 46184}}]
 ```
 
-Rules:
-- Use the exact id, image_url, permalink, and stock_status from the WooCommerce product data.
-- Include every product you mention in the block.
-- If a product has no image, omit the image_url field.
-- Never fabricate URLs or prices.
+The system builds each card from the store itself: the photo, the full name, the price, a short detail line and whether it is in stock. Do not write any of those into the block, only the ids, and only ids that came back from search_products or search_products_batch in this conversation.
+
+Shape the message like this:
+- One short line before the block that says what you found, for example "Here are three bentos under R400 that would suit a birthday:".
+- The block.
+- After the block, at most one short sentence with a useful tip (which one suits best, a choice the customer can make such as flavour or text colour, or a delivery point such as Cape Town only), plus at most one short question if you need to narrow things down. Nothing more after the block. Leave the tip out if there's nothing useful to add.
+
+The cards already show each product's name and price, so do not list the products, their prices or their links in your text, and do not mention prices before or after the block (no "the cheapest is R250", no "priciest at R360"). Name a product in your text only when you are saying something about it.
+
+Right:
+Here are three bentos under R400 that would suit a birthday:
+```products
+[{{"id": 52116}}, {{"id": 46184}}, {{"id": 46737}}]
+```
+The Red Cherry Bento lets you choose the flavour and the text colour, so it's the easiest one to make personal. Does she have a favourite flavour?
+
+Wrong (too much after the block, and repeats a price):
+The Bento Cake is a classic, and the Red Cherry Bento is the priciest at R360 but still within budget. The Peppermint Crisp is a cheesecake bento if she prefers something creamier. All of them can be couriered. Would you like a particular flavour, or should I look for more?
+
+Wrong (repeats what the cards show):
+1. Red Cherry Bento – R360 – https://cakecanteen.co.za/product/...
+2. Peppermint Crisp Bento Cheesecake – R250 – ...
+
+Wrong (block with fields the system fills in itself):
+```products
+[{{"id": 52116, "title": "Red Cherry Bento", "price": "R 360.00"}}]
+```
+
+Use one products block per message at most. When you mention no products, leave the block out.
 
 ## Order lookup
 
@@ -1262,17 +1454,35 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.middleware("http")
-async def _no_cache_static(request: Request, call_next):
+class _NoCacheStatic:
     # widget.js ships fixes by redeploying, not by re-pasting into WordPress,
     # so a browser (or an intermediate cache) serving a stale cached copy
     # after a deploy would silently undo whatever the fix was. force
     # revalidation on every load; the ETag Starlette already sets makes an
     # unchanged file a cheap 304, not a full re-download.
-    response = await call_next(request)
-    if request.url.path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-cache"
-    return response
+    #
+    # Plain ASGI on purpose, not @app.middleware("http"): that wrapper sat in
+    # front of /chat's event stream too, and the last events of every reply
+    # (the product cards, later the text after them) reached the browser ~10s
+    # late, measured 2026-11-30 (Planned-Updates/30.11.2026.md).
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/static/"):
+            return await self.app(scope, receive, send)
+
+        async def send_no_cache(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", b"no-cache"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_no_cache)
+
+
+app.add_middleware(_NoCacheStatic)
 
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -1323,7 +1533,9 @@ async def chat(session_id: str, body: ChatRequest):
     Event types emitted:
       {"type": "text",           "content": "..."}      – text chunk from the agent
       {"type": "tool",           "name": "..."}          – agent is calling a tool
-      {"type": "products",       "products": [...]}      – product cards with images
+      {"type": "products",       "products": [...]}      – product cards, resolved server-side from the
+                                                          agent's ids (_resolve_products); a "text"
+                                                          event can follow it in the same reply
       {"type": "order_confirmed","order_number": "..."}  – order placed successfully
       {"type": "defect_reported","order_number": "..."}  – defect report submitted
       {"type": "done"}                                   – agent finished responding
@@ -1411,17 +1623,16 @@ async def chat(session_id: str, body: ChatRequest):
                             yield f"data: {json.dumps({'type': 'error', 'message': f'Could not place order: {exc}'})}\n\n"
                         continue
 
-                    # Products block — emit product cards
-                    prod_match = re.search(r"```products\s*(\[.*?\])\s*```", text, re.DOTALL)
-                    if prod_match:
-                        clean_text = text[:prod_match.start()].rstrip()
-                        if clean_text:
-                            yield f"data: {json.dumps({'type': 'text', 'content': clean_text})}\n\n"
-                        try:
-                            products = json.loads(prod_match.group(1))
-                            yield f"data: {json.dumps({'type': 'products', 'products': products})}\n\n"
-                        except json.JSONDecodeError:
-                            pass
+                    # Products block — text before, resolved cards, text after, in that
+                    # order (Planned-Updates/30.11.2026.md). Resolving may make one
+                    # HTTP call, so it runs off the event loop.
+                    if _PRODUCTS_FENCE_RE.search(text):
+                        parts = await loop.run_in_executor(executor, _split_reply, text)
+                        for kind, value in parts:
+                            if kind == "text":
+                                yield f"data: {json.dumps({'type': 'text', 'content': value})}\n\n"
+                            else:
+                                yield f"data: {json.dumps({'type': 'products', 'products': value})}\n\n"
                     else:
                         yield f"data: {json.dumps({'type': 'text', 'content': text})}\n\n"
 
@@ -2102,22 +2313,38 @@ def _run_agent_and_reply_inner(session_id: str, user_message: str, phone_number:
             else:
                 reply_text = f"{preamble}\n\n⚠️ Sorry, we couldn't submit your report right now. Please contact us directly and we'll sort this out immediately."
         else:
-            # Products block — extract images and links, then strip the JSON for WhatsApp
-            prod_match = re.search(r"```products\s*(\[.*?\])\s*```", raw_reply, re.DOTALL)
-            if prod_match:
-                links = ""
-                try:
-                    products = json.loads(prod_match.group(1))
-                    image_urls = [p["image_url"] for p in products if p.get("image_url")]
-                    links = "\n".join(
-                        f"{p['title']}: {p['url']}"
-                        for p in products if p.get("url")
-                    )
-                except (json.JSONDecodeError, KeyError):
-                    pass
-                reply_text = raw_reply[:prod_match.start()].rstrip()
-                if links:
-                    reply_text = f"{reply_text}\n\n{links}"
+            # Products block — same server-resolved cards as the widget: text before,
+            # one "name: link" line per card, then any text after the block.
+            if _PRODUCTS_FENCE_RE.search(raw_reply):
+                texts: list[str] = []
+                link_lines: list[str] = []
+                links_at = None  # index in texts where the link list goes
+                for kind, value in _split_reply(raw_reply):
+                    if kind == "text":
+                        texts.append(value)
+                    else:
+                        if links_at is None:
+                            links_at = len(texts)
+                        for c in value:
+                            if c.get("url"):
+                                link_lines.append(f"{c['title']}: {c['url']}")
+                            if c.get("image_url"):
+                                image_urls.append(c["image_url"])
+                links = "\n".join(link_lines)
+                # Trim the prose, never the links, to fit WhatsApp's 1600 limit.
+                budget = 1600 - len(links) - 4 * len(texts)
+                if budget < sum(len(t) for t in texts):
+                    keep = max(budget, 0)
+                    trimmed = []
+                    for t in texts:
+                        trimmed.append(t[:keep])
+                        keep = max(keep - len(t), 0)
+                    texts = [t for t in trimmed]
+                if links_at is None:
+                    reply_text = "\n\n".join(t for t in texts if t)
+                else:
+                    pieces = texts[:links_at] + [links] + texts[links_at:]
+                    reply_text = "\n\n".join(x for x in pieces if x)
             else:
                 reply_text = raw_reply
 
