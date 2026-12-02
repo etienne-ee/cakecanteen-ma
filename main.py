@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import anthropic
@@ -438,7 +438,8 @@ def get_order(order_number: str, email: str) -> str:
     """Look up a WooCommerce order by order number and verify ownership by email.
     Returns order status, date placed, line items, delivery address, total, and
     fulfilment details (pickup date/time/location or delivery date).
-    Always ask the customer for both their order number and the email they ordered with before calling this tool."""
+    Always ask the customer for both their order number and the email they ordered with before calling this tool.
+    On WhatsApp, call find_my_orders first and use this only if it found nothing."""
     try:
         order_id = int(order_number.lstrip("#").strip())
     except ValueError:
@@ -490,6 +491,185 @@ def get_order(order_number: str, email: str) -> str:
         "fulfilment": fulfilment,
         **({"attention": result_attention} if result_attention else {}),
     })
+
+
+# ── find_my_orders: WhatsApp order lookup by the sender's number ─────────────
+# Planned-Updates/02.12.2026.md. A CUSTOM tool, not an MCP one: MCP calls arrive
+# from Anthropic with no session context, so an MCP version would have to take
+# the phone number from the model, and anyone could look up anyone's orders. As
+# a custom tool it runs in the WhatsApp loop, which passes the Twilio sender.
+PHONE_LOOKUP_DAYS = 90
+PHONE_LOOKUP_MAX = 5
+WHATSAPP_ONLY_TOOL_ERROR = ("Only available on WhatsApp. Ask for the order number and the email "
+                            "used on the order, then call get_order.")
+
+FIND_MY_ORDERS_TOOL = {
+    "type": "custom",
+    "name": "find_my_orders",
+    "description": (
+        "WhatsApp only. Find this customer's orders from the last 90 days using the WhatsApp "
+        "number they are messaging from; the number is supplied automatically, so never ask "
+        "for it. Pass order_number if you know it, to look up just that order. Returns at most "
+        "5 orders, each with its status and pickup or dispatch details. An empty list means no "
+        "order uses this number: then ask for the order number and the email used on the order "
+        "and call get_order. Never call this on the website."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "order_number": {"type": "string", "description": "Optional. The order number, with or without a leading #."},
+        },
+        "required": [],
+    },
+}
+
+
+def _phone_key(raw: str) -> str:
+    """Normalise a phone number so the WhatsApp sender and a billing phone compare equal.
+
+    South African numbers reduce to their last 9 digits, so "0828866673",
+    "+27828866673", "27 82 886 6673" and "whatsapp:+27828866673" all give
+    "828866673". Anything else keeps every digit, so a foreign number still needs
+    an exact match. Fewer than 9 digits is not usable and gives "".
+    """
+    digits = re.sub(r"\D", "", raw or "")
+    if (len(digits) == 11 and digits.startswith("27")) or (len(digits) == 10 and digits.startswith("0")):
+        digits = digits[-9:]
+    return digits if len(digits) >= 9 else ""
+
+
+def find_my_orders(order_number: str = "", whatsapp_number: str = "") -> str:
+    """This customer's recent orders, found by the number they are messaging from.
+
+    whatsapp_number comes from the WhatsApp loop (Twilio's From), never from the
+    model. Without it this refuses, so a typed-in number can never be looked up.
+    Only exact billing-phone matches are returned, with the suburb/town but never
+    the street address: a phone can be shared within a family, and the email
+    check that stands in for ownership in get_order is skipped here.
+    """
+    if not whatsapp_number:
+        return json.dumps({"error": WHATSAPP_ONLY_TOOL_ERROR})
+    key = _phone_key(whatsapp_number)
+    if not key:
+        return json.dumps({"orders": [], "count": 0})
+    wanted = _clean_order_number(order_number) if order_number else None
+
+    after = (datetime.now(timezone.utc) - timedelta(days=PHONE_LOOKUP_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        with httpx.Client(timeout=15) as http:
+            # WooCommerce's `search` is a substring match across the billing fields,
+            # so search on the 9-digit key (it matches every stored format), then
+            # keep only exact matches on the normalised billing phone below.
+            resp = http.get(
+                f"{WC_STORE_URL.rstrip('/')}/wp-json/wc/v3/orders",
+                params={
+                    "consumer_key": WC_CONSUMER_KEY,
+                    "consumer_secret": WC_CONSUMER_SECRET,
+                    "search": key,
+                    "after": after,
+                    "per_page": 20,
+                    "orderby": "date",
+                    "order": "desc",
+                },
+                headers={"User-Agent": "Mozilla/5.0 (compatible; CakeCartBot/1.0)"},
+            )
+            resp.raise_for_status()
+            orders = resp.json()
+    except httpx.HTTPStatusError as exc:
+        # Never str(exc): httpx puts the full URL, with the WC key, in it.
+        raise RuntimeError(f"WooCommerce order search failed: HTTP {exc.response.status_code}") from None
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"WooCommerce order search failed: {type(exc).__name__}") from None
+
+    matches = [o for o in orders if _phone_key((o.get("billing") or {}).get("phone", "")) == key]
+    if wanted:
+        matches = [o for o in matches if str(o.get("number")) == wanted]
+    print(f"[tool] find_my_orders → {len(matches)} match(es)")
+
+    def summary(order: dict) -> dict:
+        fulfilment = _fulfilment_from_order(order)
+        status = order.get("status") or ""
+        item = {
+            "order_number": order.get("number"),
+            "status": status,
+            "date": (order.get("date_created") or "")[:10],
+            "total": f"R {float(order.get('total', 0)):.2f}",
+            "line_items": [
+                {"name": li["name"], "quantity": li["quantity"],
+                 "total": f"R {float(li.get('total', 0)):.2f}"}
+                for li in order.get("line_items", [])
+            ],
+            "delivery_town": (order.get("shipping") or {}).get("city", ""),
+            "fulfilment": fulfilment,
+        }
+        if fulfilment.get("date_check") == "past" and status in _OPEN_ORDER_STATUSES:
+            which = "pickup" if fulfilment["type"] == "pickup" else "dispatch"
+            when = fulfilment.get("pickup_date") if which == "pickup" else fulfilment.get("delivery_date")
+            item["attention"] = (f"The {which} date ({when}) has already passed but the order status is still "
+                                 f"'{status}'. This is not normal: say so plainly and offer to pass it to the team.")
+        return item
+
+    return json.dumps({"orders": [summary(o) for o in matches[:PHONE_LOOKUP_MAX]], "count": len(matches)})
+
+
+def _answer_custom_tool(session_id: str, event, whatsapp_number: str = "") -> tuple[bool, str]:
+    """Run one custom tool call and post its result back to the session.
+
+    Returns (is_error, result_text). Only find_my_orders is a custom tool; the
+    number is always the caller's, never anything in event.input. Anything else
+    (or the website, with no number) gets an error result, so a session never
+    sits waiting on a tool nobody answers."""
+    is_error, text = True, WHATSAPP_ONLY_TOOL_ERROR
+    if event.name == "find_my_orders" and whatsapp_number:
+        try:
+            text = find_my_orders(order_number=str((event.input or {}).get("order_number") or ""),
+                                  whatsapp_number=whatsapp_number)
+            is_error = False
+        except Exception as exc:
+            text = f"Order lookup failed: {exc}"
+    elif event.name != "find_my_orders":
+        text = f"Unknown tool: {event.name}"
+    client.beta.sessions.events.send(
+        session_id,
+        events=[{
+            "type": "user.custom_tool_result",
+            "custom_tool_use_id": event.id,
+            "content": [{"type": "text", "text": text}],
+            "is_error": is_error,
+        }],
+    )
+    return is_error, text
+
+
+# The agent's whole tool list, used on create AND compared on every restart.
+AGENT_TOOLS = [
+    {
+        "type": "mcp_toolset",
+        "mcp_server_name": "woocommerce",
+        "default_config": {"permission_policy": {"type": "always_allow"}},
+    },
+    FIND_MY_ORDERS_TOOL,
+]
+
+
+def _tools_key(tools) -> str:
+    """Canonical form of a tool list, to tell whether the live agent's tools match
+    AGENT_TOOLS. Takes the live agent's typed tool objects or plain dicts, and keeps
+    only the fields this code sets: the API adds its own (configs: [],
+    default_config.enabled), which must never read as a change, or every restart
+    would republish."""
+    canon = []
+    for tool in tools or []:
+        data = tool.model_dump(exclude_none=True) if hasattr(tool, "model_dump") else dict(tool)
+        canon.append({
+            "type": data.get("type"),
+            "name": data.get("name"),
+            "description": data.get("description"),
+            "input_schema": data.get("input_schema"),
+            "mcp_server_name": data.get("mcp_server_name"),
+            "permission_policy": (data.get("default_config") or {}).get("permission_policy"),
+        })
+    return json.dumps(sorted(canon, key=lambda t: (t["type"] or "", t["name"] or "")), sort_keys=True)
 
 
 HANDOFF_FAILED_MESSAGE = "Email delivery failed: this was NOT sent to the team."
@@ -800,8 +980,8 @@ When an order tells you its collection point, match the FULL location name befor
 ### When an order is ready for collection
 There is no general "ready from" time. Each order is ready in the collection slot the customer chose at checkout, and that slot is in the order data (pickup_time). Never state a time when collection orders are ready unless it is this order's own slot, and never treat a branch's opening hours as the time an order can be collected.
 
-If a customer asks when they can collect, or tells you when they plan to come, and you have not looked up their order, say it will be ready in the collection slot they chose at checkout and offer to check it. Do not volunteer a time.
-Right: "Your order will be ready in the collection slot you picked at checkout. If you send me your order number and the email you ordered with, I can check the slot for you."
+If a customer asks when they can collect, or tells you when they plan to come, and you have not looked up their order, say it will be ready in the collection slot they chose at checkout and offer to check it. Do not volunteer a time. On WhatsApp, do not offer: call find_my_orders and give the slot it returns.
+Right (website): "Your order will be ready in the collection slot you picked at checkout. If you send me your order number and the email you ordered with, I can check the slot for you."
 Wrong: "Collection there is ready from 13:30 on the day."
 Wrong: "They're open from 08:00, so you can pop in any time after that."
 Once you have looked the order up, give its slot and location (see the order rules below).
@@ -985,13 +1165,19 @@ Use one products block per message at most. When you mention no products, leave 
 
 ## Order lookup
 
-If a customer wants to check on their order, ask for their order number and the email address they used when ordering — you need both before calling get_order.
+On WhatsApp, look the order up by the customer's number first. Whenever a WhatsApp customer asks about an order they placed (whether it is ready, where it is, collection, dispatch, payment, or a change), call find_my_orders before you ask them for anything. Pass order_number if they gave one; otherwise call it with no order number.
+- It returns one matching order: answer from it straight away, exactly as you would from get_order. Do not ask for their order number or email.
+- It returns several orders and the customer did not say which: list them briefly (order number, pickup or dispatch date, status) and ask which one they mean.
+- It returns no orders: the order is not on this number. Fall back to the website way below: ask for the order number, if you do not already have it, and the email address used on the order, then call get_order.
+find_my_orders gives the same status, fulfilment and attention fields as get_order, and the suburb or town an order goes to but never the street address, so never state or guess a street address.
+
+Never call find_my_orders on the website. On the website, if a customer wants to check on their order, ask for their order number and the email address they used when ordering — you need both before calling get_order.
 
 A natural way to ask: "Sure, what's your order number and the email address you used when you ordered?"
 
 Once you have both, call get_order. Do not guess or fabricate any order details.
 
-Look before you reassure. If a customer asks whether their order is ready, where it is, whether they can collect, or when it will arrive, you must call get_order BEFORE you say anything about their order. You may state general policy ("orders are ready in the collection slot chosen at checkout"), but never apply it to their order, and never say things like "your slot is fine", "you can head over", "it should be there" or "you should be good", until get_order has returned. If you do not yet have both the order number and the email, ask for them first and say you will check.
+Look before you reassure. If a customer asks whether their order is ready, where it is, whether they can collect, or when it will arrive, you must look the order up (find_my_orders on WhatsApp, get_order otherwise) BEFORE you say anything about their order. You may state general policy ("orders are ready in the collection slot chosen at checkout"), but never apply it to their order, and never say things like "your slot is fine", "you can head over", "it should be there" or "you should be good", until the lookup has returned. On the website, or on WhatsApp when find_my_orders found nothing, if you do not yet have both the order number and the email, ask for them first and say you will check.
 
 Check the date against today. If the pickup date, or the delivery_date (which is the dispatch date), has already passed and the order still shows processing or pending, say so plainly: "The dispatch date on your order was 3 August and it still shows as processing, which isn't normal." Never call such an order on track, fine, or normal. When this applies the order data includes an "attention" field: say what it says. Then offer the team, as set out in the escalation rules below. Call get_current_time if you need to know today's date.
 
@@ -1064,7 +1250,7 @@ Do not ask for the email a third time. On WhatsApp you already hold the customer
 
 Separately from a failed lookup, a customer may tell you something IS wrong (the order isn't at the collection point, it hasn't arrived, it's missing), or ask for something only the team can do (switching collection to delivery, changing a date). The rule is the same every time: look first, say what you found, offer the team in one short line, and forward only after a yes.
 
-1. If you have BOTH the order number and the email, call get_order first. If you have only one of them, tell the customer you can't open the order without both and go to step 3. Do not keep asking for the missing one a third time.
+1. On WhatsApp, call find_my_orders first; if it finds the order, go to step 2. Otherwise, if you have BOTH the order number and the email, call get_order first. If you have only one of them, tell the customer you can't open the order without both and go to step 3. Do not keep asking for the missing one a third time.
 2. Say what you found in a line or two: the pickup slot and location, or the dispatch date and shipping timeframe, and the status. Never state a conclusion the order data does not show. If what you found already answers them, stop there and do not offer the team. For example, they ask you to confirm the order will be ready at 16:00 and their slot is 16:00 - 17:00.
 3. Offer, in one short line: "Would you like me to pass this to the team? They'll contact you on this number." On WhatsApp you already hold the number, so do not ask for it. On the website, ask in the same message for the best email or phone number for them to reach the customer on.
 4. Call forward_query only after a yes. A contact detail given in reply to your offer counts as a yes. Pass customer_name as "Not provided" if the customer hasn't given it.
@@ -1076,9 +1262,10 @@ Do NOT make an offer first, and forward at once, only in these cases:
 - the customer asks to cancel an order and has given you the order number. You cannot cancel orders yourself, so tell them the team will handle it and forward. Other change requests (switching collection to delivery, changing a date) are NOT in this list: say what you found and offer;
 - the customer is chasing something you already forwarded (see the follow-up rules below).
 
-Worked example 1 — at the collection point:
+Worked example 1 — at the collection point (WhatsApp, and find_my_orders found no order on this number):
 
 Customer: I am at the collection point awaiting my cake order.
+(call find_my_orders — it returns no orders)
 You: Sure — what's your order number and the email address you used?
 Customer: CAB Foods Bellville
 You: (that's a location, not an identifier — ask again, still your 1st ask) What's your order number and the email you used to place it?
@@ -1093,9 +1280,7 @@ You: Done — the team has your order number and knows you're waiting there now.
 Worked example 2 — look first, then offer (WhatsApp):
 
 Customer: My cake order 12345 hasn't arrived, please help urgently
-You: I'm sorry about that. What's the email address on the order? I'll check it now.
-Customer: test@example.com
-(get_order shows a delivery order with dispatch date 3 August on Express Shipping, status processing, and today is 10 August)
+(call find_my_orders with order_number 12345 — it returns a delivery order with dispatch date 3 August on Express Shipping, status processing, and today is 10 August. Do not ask for the email.)
 You: I can see order 12345 was set for dispatch on 3 August on Express Shipping, which is 1-2 business days after dispatch, and it still shows as processing, which isn't normal. Would you like me to ask the team to check where it is? They'll contact you on this number.
 Customer: Yes please
 (call forward_query with customer_name "Not provided", the customer's number as contact, and query "Customer reports order #12345 has not arrived. Dispatch date was 3 August on Express Shipping and the order still shows as processing. Please check where it is and contact the customer.")
@@ -1403,15 +1588,22 @@ async def lifespan(app: FastAPI):
                 live_effort = live_effort.get("type")
             else:
                 live_effort = getattr(live_effort, "type", live_effort)
-            if agent.system != system_prompt or live_model != AGENT_MODEL or live_effort != AGENT_EFFORT:
+            # Tools are compared too: like the model they were only set on create, so
+            # a new or edited tool reached a fresh dev agent but never the live one
+            # (Planned-Updates/02.12.2026.md Step 0).
+            tools_changed = _tools_key(agent.tools) != _tools_key(AGENT_TOOLS)
+            if (agent.system != system_prompt or live_model != AGENT_MODEL
+                    or live_effort != AGENT_EFFORT or tools_changed):
                 updated = client.beta.agents.update(
                     agent_id,
                     version=agent.version,
                     system=system_prompt,
                     model={"id": AGENT_MODEL, "effort": AGENT_EFFORT},
+                    **({"tools": AGENT_TOOLS} if tools_changed else {}),
                 )
                 print(f"🔄 Agent updated to version {updated.version} "
                       f"(prompt changed: {agent.system != system_prompt}, "
+                      f"tools changed: {tools_changed}, "
                       f"model: {live_model}/{live_effort} → {AGENT_MODEL}/{AGENT_EFFORT})")
             else:
                 print("♻️  Prompt unchanged — reusing current agent version")
@@ -1428,13 +1620,7 @@ async def lifespan(app: FastAPI):
                         "name": "woocommerce",
                     },
                 ],
-                tools=[
-                    {
-                        "type": "mcp_toolset",
-                        "mcp_server_name": "woocommerce",
-                        "default_config": {"permission_policy": {"type": "always_allow"}},
-                    },
-                ],
+                tools=AGENT_TOOLS,
             )
             agent_id = agent.id
             set_key(ENV_FILE, "AGENT_ID", agent_id)
@@ -1643,7 +1829,17 @@ async def chat(session_id: str, body: ChatRequest):
             elif event.type == "agent.tool_use":
                 yield f"data: {json.dumps({'type': 'tool', 'name': event.name})}\n\n"
 
+            elif event.type == "agent.custom_tool_use":
+                # find_my_orders is WhatsApp only: the website has no trusted number,
+                # so it always gets the refusal. Answering at all matters: an
+                # unanswered custom tool leaves the session waiting for ever.
+                tool_event = event
+                await loop.run_in_executor(executor, lambda: _answer_custom_tool(session_id, tool_event))
+
             elif event.type == "session.status_idle":
+                stop = getattr(event, "stop_reason", None)
+                if stop and getattr(stop, "type", None) == "requires_action":
+                    continue  # waiting on the custom tool result just sent; the turn goes on
                 failures.finish()
                 if tool_failed:
                     executor.submit(
@@ -2154,6 +2350,14 @@ class _ToolFailureTracker:
             print(f"[tool] {name} failed: {text[:120]}")
             self._failed[name] = {"error": text[:300], "input": self._inputs.get(ref)}
 
+    def record_custom_failure(self, name: str, error: str) -> None:
+        """A custom tool (run in this process, so never seen by observe) failed."""
+        print(f"[tool] {name} failed: {error[:120]}")
+        self._failed[name] = {"error": error[:300], "input": None}
+
+    def clear_custom_failure(self, name: str) -> None:
+        self._failed.pop(name, None)
+
     def finish(self) -> None:
         """Call once when the turn ends. Email work runs off the request path."""
         if self._finished or not self._failed:
@@ -2249,6 +2453,13 @@ def _run_agent_and_reply_inner(session_id: str, user_message: str, phone_number:
                                 "content": [{"type": "text", "text": str(exc)}],
                             }],
                         )
+                elif event.type == "agent.custom_tool_use":
+                    # find_my_orders: the number is the Twilio sender, never the model's.
+                    is_error, result_text = _answer_custom_tool(session_id, event, whatsapp_number=phone_number)
+                    if is_error:
+                        failures.record_custom_failure(event.name, result_text)
+                    else:
+                        failures.clear_custom_failure(event.name)
                 elif event.type == "agent.message":
                     if tool_failed:
                         continue  # a tool call failed this turn — don't keep the model's fabricated text
@@ -2266,6 +2477,8 @@ def _run_agent_and_reply_inner(session_id: str, user_message: str, phone_number:
                         tool_failure_type = err_type
                 elif event.type == "session.status_idle":
                     stop = getattr(event, "stop_reason", None)
+                    if stop and getattr(stop, "type", None) == "requires_action":
+                        continue  # waiting on the custom tool result just sent; the turn goes on
                     if stop and getattr(stop, "type", None) == "retries_exhausted":
                         rate_limited = True
                     break
